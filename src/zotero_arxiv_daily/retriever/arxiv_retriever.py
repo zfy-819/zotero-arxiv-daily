@@ -4,7 +4,7 @@ from arxiv import Result as ArxivResult
 from ..protocol import Paper
 from ..utils import extract_markdown_from_pdf, extract_tex_code_from_tar
 import calendar
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import multiprocessing
 import os
 from queue import Empty
@@ -261,6 +261,20 @@ class ArxivRetriever(BaseRetriever):
             i for i in feed.entries
             if i.get("arxiv_announce_type", "new") in allowed_announce_types
         ]
+
+        if not target_entries:
+            lookback_days = int(self.config.source.arxiv.get("lookback_days", 0) or 0)
+            lookback_max = int(self.config.source.arxiv.get("lookback_max_results", 30) or 30)
+            if lookback_days > 0:
+                raw_papers = self._lookback_raw_papers(
+                    days=lookback_days,
+                    max_results=lookback_max,
+                    include_cross_list=include_cross_list,
+                )
+                if self.config.executor.debug:
+                    raw_papers = raw_papers[:10]
+                return raw_papers
+
         if self.config.executor.debug:
             target_entries = target_entries[:10]
 
@@ -276,6 +290,50 @@ class ArxivRetriever(BaseRetriever):
             raw_papers.append(_entry_to_arxiv_result(entry))
 
         return raw_papers
+
+    def _lookback_raw_papers(
+        self,
+        days: int = 3,
+        max_results: int = 30,
+        include_cross_list: bool = False,
+    ) -> list[ArxivResult]:
+        categories = list(self.config.source.arxiv.category)
+        query = " OR ".join(f"cat:{category}" for category in categories)
+        cutoff = datetime.now(timezone.utc) - timedelta(days=days)
+        logger.info(
+            f"arXiv RSS returned no new entries; falling back to submittedDate lookback "
+            f"(days={days}, categories={categories}, include_cross_list={include_cross_list})"
+        )
+        try:
+            client = arxiv.Client(page_size=100, delay_seconds=3.0, num_retries=3)
+            search = arxiv.Search(
+                query=query,
+                max_results=max_results * 3,
+                sort_by=arxiv.SortCriterion.SubmittedDate,
+                sort_order=arxiv.SortOrder.Descending,
+            )
+            results = list(client.results(search))
+        except Exception as exc:
+            logger.warning(f"arXiv lookback request failed: {exc}")
+            return []
+
+        kept: list[ArxivResult] = []
+        for result in results:
+            published = result.published
+            if published is not None and published.tzinfo is None:
+                published = published.replace(tzinfo=timezone.utc)
+            if published is None or published < cutoff:
+                continue
+            if not include_cross_list and result.primary_category not in categories:
+                continue
+            kept.append(result)
+            if len(kept) >= max_results:
+                break
+
+        logger.info(
+            f"arXiv lookback collected {len(kept)} papers submitted in the last {days} days"
+        )
+        return kept
 
     def convert_to_paper(self, raw_paper: ArxivResult) -> Paper:
         title = raw_paper.title
