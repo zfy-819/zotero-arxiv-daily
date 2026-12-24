@@ -11,6 +11,8 @@ from .construct_email import render_email
 from .utils import send_email
 from openai import OpenAI
 from tqdm import tqdm
+import json
+import os
 
 
 def normalize_path_patterns(patterns: list[str] | ListConfig | None, config_key: str) -> list[str] | None:
@@ -90,6 +92,33 @@ class Executor:
         return corpus
 
     
+    def _sent_ids_path(self) -> str:
+        return os.path.join(os.getcwd(), ".sent_ids.json")
+
+    def load_sent_ids(self) -> set[str]:
+        path = self._sent_ids_path()
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            ids = set(data.get("ids", [])) if isinstance(data, dict) else set(data)
+            logger.info(f"Loaded {len(ids)} previously sent paper ids")
+            return ids
+        except FileNotFoundError:
+            logger.info("No sent-paper state file found, starting fresh")
+            return set()
+        except Exception as exc:
+            logger.warning(f"Failed to load sent-paper state: {exc}")
+            return set()
+
+    def save_sent_ids(self, ids: set[str]) -> None:
+        path = self._sent_ids_path()
+        try:
+            with open(path, "w", encoding="utf-8") as f:
+                json.dump({"ids": sorted(ids)}, f, ensure_ascii=False, indent=2)
+            logger.info(f"Saved {len(ids)} sent paper ids for future deduplication")
+        except Exception as exc:
+            logger.warning(f"Failed to save sent-paper state: {exc}")
+
     def run(self):
         corpus = self.fetch_zotero_corpus()
         corpus = self.filter_corpus(corpus)
@@ -106,6 +135,13 @@ class Executor:
             logger.info(f"Retrieved {len(papers)} {source} papers")
             all_papers.extend(papers)
         logger.info(f"Total {len(all_papers)} papers retrieved from all sources")
+        sent_ids = self.load_sent_ids()
+        if sent_ids and all_papers:
+            fresh_papers = [p for p in all_papers if p.url not in sent_ids]
+            skipped = len(all_papers) - len(fresh_papers)
+            if skipped:
+                logger.info(f"Filtered out {skipped} papers already sent in previous runs")
+            all_papers = fresh_papers
         reranked_papers = []
         if len(all_papers) > 0:
             logger.info("Reranking papers...")
@@ -125,3 +161,4 @@ class Executor:
         email_content = render_email(reranked_papers)
         send_email(self.config, email_content)
         logger.info("Email sent successfully")
+        self.save_sent_ids(sent_ids | {p.url for p in reranked_papers if p.url})
